@@ -1,0 +1,44 @@
+services:
+  switch-a:
+    build: .
+    image: vlan-pvid-drill:latest
+    container_name: switch-a
+    environment:
+      SWITCH_NAME: A
+      HTTP_PORT: "8000"
+      UDP_HOST: 0.0.0.0
+      UDP_PORT: "9000"
+      PEER_HTTP_URL: http://switch-b:8000
+      PEER_UDP_HOST: switch-b
+      PEER_UDP_PORT: "9000"
+    ports:
+      - "18000:8000"   # 宿主机访问 A 的 /docs
+    expose:
+      - "9000/udp"
+    networks:
+      - drillnet
+
+  switch-b:
+    build: .
+    image: vlan-pvid-drill:latest
+    container_name: switch-b
+    depends_on:
+      - switch-a
+    environment:
+      SWITCH_NAME: B
+      HTTP_PORT: "8000"
+      UDP_HOST: 0.0.0.0
+      UDP_PORT: "9000"
+      PEER_HTTP_URL: http://switch-a:8000
+      PEER_UDP_HOST: switch-a
+      PEER_UDP_PORT: "9000"
+    ports:
+      - "18001:8000"   # 宿主机访问 B 的 /docs
+    expose:
+      - "9000/udp"
+    networks:
+      - drillnet
+
+networks:
+  drillnet:
+    driver: bridge
