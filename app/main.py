@@ -23,7 +23,7 @@ from .models import (
     SendFrameRequest,
     SwitchConfig,
 )
-from .switch import DEFAULT_PVID, ReconfigureRejected, SwitchEngine
+from .switch import DEFAULT_PVID, ReconfigureRejected, ReleaseBusy, SwitchEngine
 
 NAME = os.environ.get("SWITCH_NAME", "A").upper()
 HTTP_PORT = int(os.environ.get("HTTP_PORT", "8000"))
@@ -70,6 +70,18 @@ def _peer(path: str) -> str:
     return f"{PEER_HTTP_URL.rstrip('/')}{path}"
 
 
+def _rss_bytes() -> int | None:
+    """本进程当前常驻内存（VmRSS），用于观察放行路径的内存开销。"""
+    try:
+        with open("/proc/self/status", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 # ---------------------------------------------------------------- 概览
 
 @app.get("/", tags=["0-概览"])
@@ -80,7 +92,8 @@ async def overview() -> dict:
         "endpoints": [
             "POST /send-frame        选择发送端 A/B 与 VLAN(10/20/30/无标签)",
             "POST /hold              开启在途帧暂扣（默认仅无标签帧）",
-            "POST /held/release      放行/丢弃暂扣帧",
+            "POST /held/release      放行/丢弃暂扣帧（mode=detail 逐帧明细 / summary 汇总计数）",
+            "GET  /held/release/status  汇总放行状态（busy/进度/最近批次/RSS）",
             "GET  /held              查看暂扣队列",
             "POST /reconfigure       两阶段修改两端默认 VLAN（可注入拒绝）",
             "POST /restore           失败恢复：两端 PVID 强制回到 10",
@@ -163,9 +176,24 @@ async def held_list_peer() -> list[dict]:
 
 @app.post("/held/release", tags=["2-数据面-暂扣"])
 async def held_release(req: ReleaseRequest) -> dict:
+    """放行（discard=false）或丢弃（discard=true）暂扣帧。
+
+    - mode=detail（默认，原有用法）：一次性处理，响应带逐帧明细 entries。
+    - mode=summary：后台按入队顺序逐帧处理，只回交付/丢弃计数；
+      额外内存不随帧数增长，放行期间正常收包不被拖住；
+      同一端同时只受理一批，重复请求返回 409；/reset 可中止并回报已处理数。
+    """
+    if req.mode == "summary":
+        try:
+            batch = engine.begin_summary_release(discard=req.discard)
+        except ReleaseBusy as exc:
+            raise HTTPException(409, str(exc)) from exc
+        await batch.event.wait()
+        return {"switch": NAME, "mode": "summary", **batch.result()}
     released = engine.release_held(discard=req.discard)
     return {
         "switch": NAME,
+        "mode": "detail",
         "action": "discard" if req.discard else "deliver",
         "count": len(released),
         "entries": released,
@@ -175,11 +203,32 @@ async def held_release(req: ReleaseRequest) -> dict:
 @app.post("/held/release/peer", tags=["2-数据面-暂扣"])
 async def held_release_peer(req: ReleaseRequest) -> dict:
     try:
-        r = await client.post(_peer("/held/release"), json=req.model_dump())
+        r = await client.post(_peer("/held/release"), json=req.model_dump(mode="json"))
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"对端放行暂扣帧失败: {exc}") from exc
+    if r.status_code == 409:  # 对端已有汇总批次在放行：透传"忙"而不是包成 502
+        raise HTTPException(409, f"对端 {engine.peer_name} 忙: {r.json().get('detail', '')}")
+    try:
+        r.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"对端放行暂扣帧失败: {exc}") from exc
+    return r.json()
+
+
+@app.get("/held/release/status", tags=["2-数据面-暂扣"])
+async def release_status() -> dict:
+    """本端汇总放行状态：busy、当前批次实时进度、最近批次结果、进程 RSS。"""
+    return {"switch": NAME, **engine.release_status(), "rss_bytes": _rss_bytes()}
+
+
+@app.get("/held/release/status/peer", tags=["2-数据面-暂扣"])
+async def release_status_peer() -> dict:
+    try:
+        r = await client.get(_peer("/held/release/status"))
         r.raise_for_status()
         return r.json()
     except httpx.HTTPError as exc:
-        raise HTTPException(502, f"对端放行暂扣帧失败: {exc}") from exc
+        raise HTTPException(502, f"查询对端放行状态失败: {exc}") from exc
 
 
 # ---------------------------------------------------------------- 改配

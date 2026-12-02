@@ -17,20 +17,50 @@
 | 成功后两端用无标签帧收发 VLAN 20 | 改配提交后新无标签帧 `delivered_vlan=20`，测试已覆盖 |
 | 可让一端拒绝改配 | `/reconfigure` 支持 `reject_at: "A"|"B"` 故障注入 |
 | 失败时两端恢复默认 VLAN 10 | prepare/commit 任一失败触发两端 rollback，PVID 强制回 10，暂扣帧仍可放行 |
+| 大批量放行不拖住收包 | `/held/release` 加 `mode=summary`：后台逐帧处理、只回计数，详见下文「汇总放行模式」 |
 | Docker Compose 启动 | 见下文；`docker compose up --build` 即可 |
 | 从 /docs 查两端配置和每帧实收 VLAN | `/config`、`/config/peer`、`/frames`、`/frames/peer` |
+
+## 汇总放行模式（mode=summary）
+
+**问题**：详单模式一次性在锁内处理全部暂扣帧并构建整批 `entries` 明细，
+积压几千帧时会拖住本端正常收包，且响应体/内存随帧数线性增长。
+
+**用法**：`POST /held/release`（本端）与 `/held/release/peer`（对端）的 body 加
+`"mode": "summary"`；`discard` 语义不变（true=丢弃、false=放行）。
+默认 `mode=detail` 保持原详单行为不变。
+
+**语义**（与需求逐条对应）：
+
+| 规则 | 实现 |
+| --- | --- |
+| 正常完成只回计数 | 响应仅 `total/processed/delivered/discarded` 等计数，无 `entries` |
+| 放行额外内存 O(1) | 受理时把暂扣队列（deque）**整体切走**（所有权转移，不复制帧数据），worker 逐帧 `popleft` 处理即释放；不构建明细列表，帧日志走 MAX_LOG=500 有界环形缓冲 |
+| 只处理受理时已暂扣的帧 | 受理瞬间切走队列；之后新暂扣的帧进入新队列，**留到下一批** |
+| 按入队顺序放行 | deque 先进先出；各帧沿用受理时记录的 VLAN，不按放行时 PVID 重新归类 |
+| 无需暂扣的帧继续交付 | worker 每处理一帧让出一次事件循环，收包/新帧入队/其他请求可穿插 |
+| 同端重复放行报忙 | 同端同时只受理一批，重复请求返回 **409**（对端转发接口透传 409） |
+| /reset 中止未完成批次 | reset 递增配置代次（epoch）作废批次：worker 处理下一帧前发现代次失效即中止，**剩余帧不再交付、不再写帧日志**，也不触碰重置后新收到的帧；原请求收到 `aborted=true` + 已处理数 |
+
+**状态观测**：`GET /held/release/status`（及对端 `/held/release/status/peer`）
+返回 `busy`、当前批次实时进度、最近批次结果、进程 RSS（`rss_bytes`），
+便于在 /docs 上观察大批次放行过程。
 
 ## 目录结构
 
 ```
 app/
   frames.py    # 802.1Q 以太网帧 build/parse（TPID 0x8100、TCI/VID、EtherType 0x88B5）
-  switch.py    # SwitchEngine：PVID/暂扣/两阶段改配原语、UDP endpoint、帧日志（线程安全）
+  switch.py    # SwitchEngine：PVID/暂扣/两阶段改配原语、UDP endpoint、帧日志（线程安全）、
+               #   汇总放行批次（deque 整体切走 + epoch 作废）
   models.py    # Pydantic 请求/响应模型
   main.py      # FastAPI 路由 + 两交换机协调器（prepare/commit/rollback）
 scripts/
   run_local.sh / stop_local.sh   # 无 Docker 时的双 uvicorn 进程启停
-  drill.py                       # 端到端自动演练（77 条断言）
+  drill.py                       # 端到端自动演练（100 条断言，含汇总模式基本功能）
+  summary_check.py               # 汇总放行并发行为自测（28 条断言：放行中收包、
+                                 #   新帧入队、忙则 409、reset 中止、内存对照）
+  memory_check.py                # 引擎级 tracemalloc 内存核对（detail vs summary）
 Dockerfile / docker-compose.yml
 ```
 
@@ -45,13 +75,16 @@ docker compose up --build
 ```
 
 容器内：HTTP 8000（API）、UDP 9000（以太网帧），两容器接入同一 bridge 网络，
-通过服务名 `switch-a`/`switch-b` 互访。
+通过服务名 `switch-a`/`switch-b` 互访；宿主机 19000/19001(udp) 分别映射到
+A/B 的帧端口（自测脚本直发 UDP 帧用，与本地双进程端口一致）。
 
 ### 方式二：本地双进程（本仓库实测所用，无 Docker 环境）
 
 ```bash
 bash scripts/run_local.sh          # A: HTTP 18000/UDP 19000，B: HTTP 18001/UDP 19001
-python3 -I scripts/drill.py        # 全自动演练 + 断言
+python3 -I scripts/drill.py        # 全自动演练 + 断言（100 条）
+python3 -I scripts/summary_check.py  # 汇总放行并发行为自测（28 条）
+python3 -I scripts/memory_check.py   # 引擎级内存核对（tracemalloc）
 bash scripts/stop_local.sh
 ```
 
@@ -66,9 +99,13 @@ bash scripts/stop_local.sh
 6. `POST /reconfigure`，body `{"new_pvid": 20}`：两阶段 prepare→commit。
 7. `POST /held/release` 与 `/held/release/peer`（`{"discard": false}`）：
    旧帧按受理时 VLAN 10 交付；日志 note 明确写"不重新归类"。
+   积压量大时改用 `{"mode": "summary"}`：只回交付/丢弃计数；
+   放行期间可用 `GET /held/release/status` 观察进度。
 8. `POST /hold/off`、`/hold/off/peer` 关暂扣，再发无标签帧 → 实收 VLAN 20。
 9. 失败演练：`POST /reconfigure` body `{"new_pvid": 30, "reject_at": "B"}`，
    响应与两端 `/config` 均显示 PVID 回到 10。
+10. 中止演练：大批次汇总放行进行中 `POST /reset`，原放行请求返回
+    `aborted=true` 与已处理数，剩余帧不再写帧日志。
 
 ## 帧日志字段（`GET /frames`）
 
@@ -78,7 +115,7 @@ bash scripts/stop_local.sh
 
 ## 实测结果
 
-`python3 -I scripts/drill.py` → **77/77 断言通过**，覆盖：
+`python3 -I scripts/drill.py` → **100/100 断言通过**，覆盖：
 
 - 基线：VLAN 10/20/30 带标签帧按标签交付；无标签帧按 PVID=10 交付；
   `raw_hex` 校验带标签帧含 `8100`、无标签帧无 802.1Q 头。
@@ -87,12 +124,46 @@ bash scripts/stop_local.sh
   VLAN 10 与 VLAN 30 带标签帧全程通行；暂扣窗口内 VLAN 30 即时交付。
 - 失败恢复：B（及 A）拒绝注入均可触发 prepare 阶段中止，两端 PVID 回 10、
   无悬挂事务；在途暂扣帧按受理 VLAN 继续交付；回滚后新无标签帧重新按 VLAN 10 交付。
+- 汇总放行基本功能：响应只回计数无 entries；改配后放行仍按受理 VLAN 10 交付；
+  详单模式（默认）逐帧 entries 保留；汇总丢弃只回丢弃数；空队列返回零计数；
+  状态端点可查最近批次。
 - 健壮性：UDP 双向收发计数正确；畸形/空 UDP 数据报被丢弃并记日志，服务不中断。
+
+`python3 -I scripts/summary_check.py` → **28/28 断言通过**，覆盖：
+
+- 300 帧按入队顺序（FIFO）交付，各帧沿用受理时 VLAN。
+- 18000 帧大批次放行期间：20 个带标签帧全部即时交付（收包不被拖住）；
+  中途新暂扣的 40 帧进入新队列、不计入当前批次 total，由下一批放行；
+  本端与对端转发接口的重复汇总放行均返回 409。
+- 8000 帧批次放行中 `/reset`：原请求返回 `aborted=true` 与已处理数
+  （实测 437/8000），reset 后旧批未再写任何帧日志，
+  重置后新收到的 5 帧直接正常交付。
+- 内存对照（容器级 RSS 经 `/held/release/status` 观测）：
+
+  | 积压帧数 | 模式 | 响应体 | B 进程 RSS |
+  | --- | --- | --- | --- |
+  | 1540 | summary | 239 B | 74.2 MiB |
+  | 4000 | summary | 239 B | 74.2 MiB |
+  | 1540 | detail | 756,214 B | 72.2 MiB |
+  | 4000 | detail | 1,964,074 B | 72.7 MiB |
+
+`python3 -I scripts/memory_check.py` → **3/3 通过**（引擎级 tracemalloc 峰值分配）：
+
+  | 积压帧数 | detail 峰值 | summary 峰值 |
+  | --- | --- | --- |
+  | 100 | 0.09 MiB | 0.08 MiB |
+  | 1000 | 0.84 MiB | 0.40 MiB |
+  | 5000 | 4.31 MiB | 0.40 MiB |
+
+  detail 峰值随帧数线性增长；summary 峰值在积压量超过日志环形缓冲
+  （MAX_LOG=500）后不再增长——放行的额外内存不随本批帧数增长。
 
 ## 待补项 / 简化说明
 
 1. **未在真实 Docker 守护进程中验证**：当前环境无 root、无 Docker、用户命名空间被禁，
-   仅完成 compose 文件静态检查；等价行为用本地双 uvicorn 进程实测。
+   仅完成 compose 文件静态检查；等价行为用本地双 uvicorn 进程实测
+   （compose 已把 UDP 19000/19001 映射到宿主机，与本地双进程端口一致，
+   `summary_check.py` 在两种部署下均可直接运行）。
 2. 以太网帧为**模拟封装**：EtherType 0x88B5 是演练自定义值，payload 是 JSON 元数据；
    未接真实 AF_PACKET/网卡，不含 FCS，不模拟 STP/VTP/LLDP 等控制平面协议。
 3. 放行 VLAN 列表固定 [10,20,30]，未做动态 allowed-VLAN 增删与 tag 剥离/重打（egress untag）。
@@ -100,3 +171,7 @@ bash scripts/stop_local.sh
    仅做尽力回滚并在响应中提示手动 `/restore`，没有租约/ fencing。
 5. 状态仅在内存，重启即丢；帧日志环形缓冲上限 500 条，无持久化与鉴权（仅本地演练用途）。
 6. 暂扣为按端口全量暂扣（默认只拦无标签帧），未实现按 ACL/流表的选择性暂扣与限流。
+7. 汇总放行逐帧写帧日志（走有界环形缓冲），未做"大批量时按批聚合日志"的降载；
+   详单模式（detail）仍是全锁内一次性处理，超大积压时建议直接用 summary。
+8. 汇总批次的吞吐取决于事件循环调度（每帧让出一次），未做自适应批量化；
+   进程关闭（lifespan shutdown）时未显式等待进行中的批次收尾。

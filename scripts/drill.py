@@ -222,6 +222,86 @@ def main() -> int:
         expect(after["frame_id"], "A", False, 10)
         verify_frames(c, "回滚后")
 
+        # --------------------------------------- 4. 汇总放行模式（summary）
+        section("4. 汇总放行：只回计数、沿用受理 VLAN、详单/丢弃用法保留")
+        c.post("/reset", params={"clear_logs": "true"}).raise_for_status()
+        expectations.clear()  # 日志已清空，旧帧不再可核对，重新登记
+        c.post("/hold", json={"tagged_too": False}).raise_for_status()
+        c.post("/hold/peer", json={"tagged_too": False}).raise_for_status()
+
+        # 4.1 两端各扣一批：A 扣 3 帧（B 发来），B 扣 2 帧（A 发来）
+        s1 = send(c, "B", None, "汇总测试 B->A #1（扣在 A）")
+        s2 = send(c, "B", None, "汇总测试 B->A #2（扣在 A）")
+        s3 = send(c, "B", None, "汇总测试 B->A #3（扣在 A）")
+        p1 = send(c, "A", None, "汇总测试 A->B #1（扣在 B）")
+        p2 = send(c, "A", None, "汇总测试 A->B #2（扣在 B）")
+        time.sleep(0.3)
+        check(len(c.get("/held").json()) == 3, "A 端暂扣 3 帧")
+        check(len(c.get("/held/peer").json()) == 2, "B 端暂扣 2 帧")
+
+        # 4.2 改配 PVID 10 -> 20，验证汇总放行仍按受理时 VLAN 10 交付
+        r = c.post("/reconfigure", json={"new_pvid": 20}).json()
+        check(r["success"], "改配 10->20 成功（为验证受理 VLAN 沿用）")
+
+        # 4.3 汇总放行本端（A）：响应只有计数、无逐帧明细
+        rel_a = c.post("/held/release", json={"mode": "summary", "discard": False}).json()
+        check(rel_a["mode"] == "summary" and "entries" not in rel_a,
+              "汇总模式响应不含逐帧明细 entries", detail=str(rel_a)[:200])
+        check(rel_a["total"] == 3 and rel_a["delivered"] == 3
+              and rel_a["discarded"] == 0 and not rel_a["aborted"],
+              "A 端汇总放行：交付 3、丢弃 0、未中止", detail=str(rel_a)[:200])
+
+        # 4.4 汇总放行对端（B，经 /held/release/peer 转发）
+        rel_b = c.post("/held/release/peer", json={"mode": "summary"}).json()
+        check(rel_b["total"] == 2 and rel_b["delivered"] == 2
+              and rel_b["discarded"] == 0,
+              "B 端汇总放行（对端接口）：交付 2、丢弃 0", detail=str(rel_b)[:200])
+
+        # 4.5 帧日志核对：按受理时 VLAN 10 交付，而非新 PVID 20
+        for f in (s1, s2, s3):
+            expect(f["frame_id"], "A", False, 10)
+        for f in (p1, p2):
+            expect(f["frame_id"], "B", False, 10)
+        verify_frames(c, "汇总放行-受理VLAN沿用")
+
+        # 4.6 详单模式保留：再扣 1 帧（改配后受理 VLAN=20），detail 返回 entries
+        d1 = send(c, "B", None, "详单回归帧（扣在 A，受理 VLAN=20）")
+        time.sleep(0.2)
+        rel_d = c.post("/held/release", json={"discard": False}).json()
+        check(rel_d["count"] == 1 and len(rel_d["entries"]) == 1
+              and rel_d["entries"][0]["frame_id"] == d1["frame_id"],
+              "详单模式保留：默认仍返回逐帧 entries", detail=str(rel_d)[:200])
+        expect(d1["frame_id"], "A", False, 20)
+        verify_frames(c, "详单回归")
+
+        # 4.7 汇总丢弃：discard=true 时只回丢弃数
+        x1 = send(c, "B", None, "汇总丢弃 #1")
+        x2 = send(c, "B", None, "汇总丢弃 #2")
+        time.sleep(0.2)
+        rel_x = c.post("/held/release",
+                       json={"mode": "summary", "discard": True}).json()
+        check(rel_x["delivered"] == 0 and rel_x["discarded"] == 2
+              and rel_x["total"] == 2,
+              "汇总丢弃：交付 0、丢弃 2", detail=str(rel_x)[:200])
+        logs_a = c.get("/frames").json()
+        check(any(f["frame_id"] == x1["frame_id"] and "人工丢弃" in f["note"]
+                  for f in logs_a), "被丢弃帧在帧日志留有丢弃记录")
+
+        # 4.8 空队列汇总放行 + 状态端点
+        rel_e = c.post("/held/release", json={"mode": "summary"}).json()
+        check(rel_e["total"] == 0 and rel_e["delivered"] == 0
+              and rel_e["discarded"] == 0,
+              "空队列汇总放行返回零计数", detail=str(rel_e)[:200])
+        st = c.get("/held/release/status").json()
+        check(st["busy"] is False and st["last"] is not None
+              and st["last"]["total"] == 0,
+              "状态端点：空闲且可查最近批次", detail=str(st)[:200])
+        stp = c.get("/held/release/status/peer").json()
+        check(stp["switch"] == "B" and stp["busy"] is False,
+              "状态端点（对端）：可查 B 端放行状态", detail=str(stp)[:200])
+        c.post("/hold/off").raise_for_status()
+        c.post("/hold/off/peer").raise_for_status()
+
         # ------------------------------------------------------------ 汇总
         section("汇总")
         total = len(results)

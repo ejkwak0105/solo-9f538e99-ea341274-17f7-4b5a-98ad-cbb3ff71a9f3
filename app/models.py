@@ -41,6 +41,14 @@ class HoldRequest(BaseModel):
 
 class ReleaseRequest(BaseModel):
     discard: bool = Field(default=False, description="true = 丢弃暂扣帧；false = 放行")
+    mode: Literal["detail", "summary"] = Field(
+        default="detail",
+        description=(
+            "detail = 原有用法：一次性处理并返回逐帧明细 entries；"
+            "summary = 汇总模式：后台按入队顺序逐帧处理，仅回交付/丢弃计数，"
+            "额外内存不随本批帧数增长，且不再拖住正常收包"
+        ),
+    )
 
 
 class FrameLogEntry(BaseModel):
@@ -81,6 +89,7 @@ class SwitchConfig(BaseModel):
     prepared_pvid: Optional[int] = None
     config_generation: int = 0
     held_count: int
+    release_busy: bool = False
     tx_count: int
     rx_count: int
     drill_ethertype: str = ""

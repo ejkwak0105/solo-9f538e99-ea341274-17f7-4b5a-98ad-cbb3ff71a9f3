@@ -13,6 +13,7 @@ services:
       PEER_UDP_PORT: "9000"
     ports:
       - "18000:8000"   # 宿主机访问 A 的 /docs
+      - "19000:9000/udp"  # 宿主机可向 A 直发 UDP 帧（自测脚本用）
     expose:
       - "9000/udp"
     networks:
@@ -34,6 +35,7 @@ services:
       PEER_UDP_PORT: "9000"
     ports:
       - "18001:8000"   # 宿主机访问 B 的 /docs
+      - "19001:9000/udp"  # 宿主机可向 B 直发 UDP 帧（自测脚本用）
     expose:
       - "9000/udp"
     networks:
